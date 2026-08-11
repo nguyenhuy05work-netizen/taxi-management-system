@@ -1,0 +1,122 @@
+2) Kiến trúc tổng quan (Frontend ↔ Backend)
+Backend (Spring Boot)
+Cấu trúc theo lớp phổ biến:
+
+Entity (DB): User, Customer, Driver, Vehicle, Trip, Payment
+Repository (truy vấn): ví dụ TripRepository, VehicleRepository, DriverRepository
+DTO: request/response riêng cho API web/admin và API quản trị
+Service (business logic):
+Có 2 TripService khác nhau (rất quan trọng):
+com.example.qltaxi.trip.service.TripService (bean tripAppService) → luồng “app tạo/chấp nhận/đi/chở/hoàn thành chuyến” tại /trips/**
+com.example.qltaxi.trip.TripService (bean mgmtTripService) → luồng “trip management” cho web tại /trip-mgmt
+Controller (routing):
+Auth: /auth/login, /auth/register
+App trips: /trips/**
+Trip management: /trip-mgmt/** (mình đã thêm)
+Stats: /stats/dashboard, /stats/full
+Drivers (admin): /admin/drivers/**
+Vehicles: /vehicles/**
+Security (JWT)
+AuthService.login() kiểm tra BCrypt và trả về JWT + role.
+JwtFilter đọc Authorization: Bearer ... và set SecurityContext (authorities dạng ROLE_ADMIN/ROLE_DRIVER/...).
+SecurityConfig:
+/auth/** cho phép public
+các endpoint admin dùng @PreAuthorize("hasRole('ADMIN')")
+endpoint còn lại yêu cầu authenticated (frontend đã chặn role không phải ADMIN qua ProtectedRoute)
+Frontend (React)
+Token lưu ở localStorage (token, role)
+src/services/api.js có interceptor gắn Authorization: Bearer <token> cho mọi request.
+Routes chính:
+/dashboard → Dashboard.jsx gọi GET /stats/dashboard
+/statistics → Statistics.jsx gọi GET /stats/full
+/trips → TripManagement.jsx gọi GET /trip-mgmt
+/add-driver, /drivers/:id → tạo/đổi xe cho tài xế
+3) Luồng hoạt động chi tiết (đúng theo hệ thống của bạn)
+A. Login & phân quyền
+FE submit /auth/login với {username,password}
+BE:
+tìm user theo username (UserRepository.findByUsername)
+passwordEncoder.matches(...)
+generate JWT (JwtUtil.generateToken) claim role
+FE lưu token/role → mọi request sau tự gắn Bearer
+JwtFilter parse token → set role để @PreAuthorize trên controller/service chạy đúng.
+B. Chuyến đi (App → DB → Web thống kê)
+Luồng app tại /trips/**:
+
+Customer tạo chuyến: POST /trips
+tripAppService.createTrip() set:
+customer
+status=PENDING
+driver=null
+Driver chấp nhận: POST /trips/{id}/accept
+tripAppService.acceptTrip() set:
+trip.driver=driver
+status=ACCEPTED
+Bắt đầu / đón khách:
+POST /trips/{id}/start → status=PICKUP
+POST /trips/{id}/pickup → status=IN_PROGRESS
+Hoàn thành: POST /trips/{id}/complete
+Mình sửa để đồng bộ thống kê:
+tính fare → ghi trip.price
+ghi trip.status=COMPLETED
+ghi trip.completedAt=now
+tạo Payment (PENDING)
+Web thống kê:
+TripManagement đọc DB qua GET /trip-mgmt
+StatsService.dashboard() đọc:
+revenueToday dựa trên Trip.price + completedAt
+Kết quả: app đẩy state vào DB xong thì web tự phản ánh trong danh sách chuyến và biểu đồ/doanh thu.
+
+C. Trip Management (Web)
+FE /trips gọi GET /trip-mgmt.
+Backend mới thêm TripMgmtController:
+map trực tiếp tới mgmtTripService.findAll()/getById()/create()/update()/assign()/start()/pickup()/cancel()/complete()/delete().
+mgmtTripService.findAll() tự lọc theo role của user:
+ADMIN → thấy toàn bộ
+DRIVER/CUSTOMER → lọc theo driver/customer tương ứng.
+D. Tạo tài khoản tài xế & gán xe (có thể đổi)
+Admin tạo tài xế trên FE (AddDriver.jsx)
+FE load /vehicles, lọc available và assignedDriverId == null
+FE gửi POST /admin/drivers kèm vehicleId
+Backend:
+DriverController nhận CreateDriverRequest
+DriverService.createDriver(request):
+tạo User role DRIVER + hash password
+tạo Driver
+nếu có vehicleId → gọi assignVehicleToDriver(driverId, vehicleId)
+Đổi xe:
+FE DriverDetail.jsx gọi PUT /admin/drivers/{id}/vehicle?vehicleId=...
+Backend unassign xe đang gán cho driver đó → gán xe mới.
+4) “Giải thích rõ code” (những điểm quan trọng nhất)
+4.1. completeTrip() (luồng app → doanh thu web)
+Trước đây khi app complete chuyến:
+chỉ set Trip.status=COMPLETED
+không set Trip.completedAt
+và không update Trip.price từ fare tính toán (fare chỉ nằm ở Payment)
+Mình sửa để:
+trip.price = fare
+trip.completedAt = now
+giúp StatsService.dashboard() đọc được doanh thu.
+4.2. TripMgmtController + TripService (luồng web /trip-mgmt)
+FE không gọi /trips/** để quản trị mà gọi /trip-mgmt.
+Vì backend chưa có controller nên FE nhận rỗng.
+Mình tạo controller /trip-mgmt map 1-1 tới mgmtTripService để web đọc đúng DTO TripResponse (pickup/destination/driverName/tripTime/status/id).
+4.3. Gán xe cho driver
+vehicles.assigned_driver_id là nguồn “truth” cho xe thuộc ai.
+Mình đảm bảo:
+tạo driver có thể nhận vehicleId và gán ngay
+có endpoint đổi xe (PUT /admin/drivers/{id}/vehicle)
+backend giữ model “1 driver ⇄ 1 xe hiển thị” bằng cách unassign các xe đang gán cho driver trước khi gán xe mới.
+5) Tác động qua lại giữa các file (tóm tắt)
+Backend:
+TripService (app) → quyết định Trip.price + Trip.completedAt trong DB ⇒ ảnh hưởng trực tiếp biểu đồ/doanh thu.
+TripMgmtController → cung cấp dữ liệu trips cho trang web /trips.
+DriverService + DriverController → tạo/đổi xe cho driver ⇒ ảnh hưởng AddDriver.jsx và DriverDetail.jsx.
+Frontend:
+TripManagement.jsx/tripService.js → phụ thuộc /trip-mgmt.
+Dashboard.jsx/Statistics.jsx → phụ thuộc /stats/dashboard & /stats/full.
+AddDriver.jsx/DriverDetail.jsx → phụ thuộc POST /admin/drivers có vehicleId và PUT /admin/drivers/{id}/vehicle.
+Lưu ý nhỏ (liên quan build FE)
+Lúc mình chạy npm run build trong taxi-fe thì bị lỗi ESLint “conflicted between taxi-fe và taxi-FE”. Lỗi này có vẻ đến từ việc bạn đang có 2 folder khác nhau chỉ khác hoa/thường trong d:\taxi-project (taxi-fe và taxi-FE). Nếu bạn muốn mình fix để build chạy ổn định, mình cần bạn confirm bạn muốn giữ folder nào là “nguồn đúng” (và folder còn lại bỏ/clean).
+
+Nếu bạn muốn, mình sẽ làm tiếp phần review sâu hơn theo từng module (entity/repository/service) + flow diagram cho đúng style “review dự án” (hiện tại mình mới review theo luồng chính và kiến trúc tổng).
